@@ -16,21 +16,65 @@ jobs:
             # Needed when the project's commitlint config imports packages from node_modules
             - run: pnpm install --frozen-lockfile
             # Use the project's commitlint config if it has one, otherwise install
-            # @dhis2/config-commitlint. The path must be relative to the workspace, since
-            # that's the only directory mounted into the commitlint action's container.
+            # @dhis2/config-commitlint. Run the project's own commitlint if it has one;
+            # otherwise install the commitlint major that matches the config's
+            # @commitlint/config-conventional, since an older commitlint fails on rules it
+            # doesn't implement ("Found rules without implementation").
             - id: commitlint
               run: |
+                  tools="$RUNNER_TEMP/commitlint"
+                  mkdir -p "$tools"
                   shopt -s nullglob
                   project_configs=(commitlint.config.* .commitlintrc*)
                   if [ ${#project_configs[@]} -gt 0 ]; then
-                    config_path="${project_configs[0]}"
+                    config_path="$PWD/${project_configs[0]}"
                   else
-                    mkdir -p .commitlint
-                    pnpm add --dir .commitlint --ignore-workspace @dhis2/config-commitlint@0
-                    config_path=$(node -p 'path.relative(process.cwd(), require.resolve("@dhis2/config-commitlint", { paths: [".commitlint"] }))')
+                    pnpm add --dir "$tools" @dhis2/config-commitlint@0
+                    config_path=$(node -p 'require.resolve("@dhis2/config-commitlint", { paths: [process.argv[1]] })' "$tools")
                   fi
-                  echo "Using commitlint config: $config_path"
+                  if [ -x node_modules/.bin/commitlint ]; then
+                    commitlint_bin="$PWD/node_modules/.bin/commitlint"
+                  else
+                    major=$(node -p '
+                      const path = require("path")
+                      const from = [path.dirname(process.argv[1])]
+                      const resolve = (id, paths) => { try { return require.resolve(id, { paths }) } catch { return null } }
+                      const shared = resolve("@dhis2/config-commitlint/package.json", from)
+                      const conventional = resolve("@commitlint/config-conventional/package.json", from)
+                        ?? (shared && resolve("@commitlint/config-conventional/package.json", [path.dirname(shared)]))
+                      conventional ? require(conventional).version.split(".")[0] : ""
+                    ' "$config_path")
+                    pnpm add --dir "$tools" "commitlint@${major:-latest}"
+                    commitlint_bin="$tools/node_modules/.bin/commitlint"
+                  fi
+                  echo "Using commitlint $("$commitlint_bin" --version) with config: $config_path"
                   echo "CONFIG_PATH=$config_path" >> "$GITHUB_OUTPUT"
-            - uses: wagoid/commitlint-github-action@v6
-              with:
-                  configFile: ${{ steps.commitlint.outputs.CONFIG_PATH }}
+                  echo "COMMITLINT=$commitlint_bin" >> "$GITHUB_OUTPUT"
+            # Lint the pull request's commits, or the pushed commits. For a new branch or a
+            # force push (where `before` isn't an ancestor), lint the commits that aren't on
+            # the default branch yet.
+            - run: |
+                  if [ -n "$PR_BASE" ]; then
+                    from="$PR_BASE"
+                    to="$PR_HEAD"
+                  else
+                    from="$BEFORE"
+                    to="$SHA"
+                    if [ -z "$from" ] || [ "$from" = "0000000000000000000000000000000000000000" ] \
+                      || ! git merge-base --is-ancestor "$from" "$to" 2>/dev/null; then
+                      from=$(git merge-base "origin/$DEFAULT_BRANCH" "$to" 2>/dev/null || true)
+                    fi
+                  fi
+                  if [ -z "$from" ] || [ "$from" = "$to" ]; then
+                    "$COMMITLINT" --config "$CONFIG_PATH" --last --verbose
+                  else
+                    "$COMMITLINT" --config "$CONFIG_PATH" --from "$from" --to "$to" --verbose
+                  fi
+              env:
+                  PR_BASE: ${{ github.event.pull_request.base.sha }}
+                  PR_HEAD: ${{ github.event.pull_request.head.sha }}
+                  BEFORE: ${{ github.event.before }}
+                  SHA: ${{ github.sha }}
+                  DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+                  CONFIG_PATH: ${{ steps.commitlint.outputs.CONFIG_PATH }}
+                  COMMITLINT: ${{ steps.commitlint.outputs.COMMITLINT }}
