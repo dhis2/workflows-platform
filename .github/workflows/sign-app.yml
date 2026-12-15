@@ -1,0 +1,162 @@
+# PROOF OF CONCEPT, NEVER MERGE. Delete the branch after the test.
+#
+# Builds an app zip, signs it with Sigstore and checks the signature, from this shared repository.
+# Apps call it like the other workflows here:
+#
+#     jobs:
+#         sign:
+#             permissions:
+#                 contents: read
+#                 id-token: write
+#             uses: dhis2/workflows-platform/.github/workflows/sign-app.yml@poc/sigstore-signing
+#
+# Why it lives here: a Sigstore certificate names the workflow that does the signing. With that
+# workflow in one shared repository, every DHIS2 app is signed by the same identity, and the app's
+# own repository is recorded next to it in the certificate. A verifier then pins one signer for all
+# apps and checks the source repository for each.
+#
+# It publishes nothing: no release, no App Hub upload, no build pushed to d2-ci. The zip and its
+# signature are kept as a workflow artifact for 7 days. Signing uses Sigstore's STAGING instance.
+#
+# In the real thing these steps would sit inside release.yml, in the job that builds the zip, so
+# that the bytes that get signed are the bytes that get released.
+
+on:
+    workflow_call:
+
+jobs:
+    sign:
+        runs-on: ubuntu-latest
+        permissions:
+            contents: read
+            id-token: write
+        env:
+            OIDC_ISSUER: https://token.actions.githubusercontent.com
+            # The signer: this workflow, in this shared repository, at the ref the app called it by.
+            # Written out because a called workflow cannot read its own ref from any context.
+            SIGNER_IDENTITY: https://github.com/dhis2/workflows-platform/.github/workflows/sign-app.yml@refs/heads/poc/sigstore-signing
+            # The app's workflow that called this one. It must NOT be accepted as the signer.
+            CALLER_IDENTITY: https://github.com/${{ github.workflow_ref }}
+        steps:
+            # Checks out the app that called this workflow, not this repository
+            - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+              with:
+                  persist-credentials: false
+
+            - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+              with:
+                  node-version: 20
+                  cache: yarn
+
+            - run: yarn install --frozen-lockfile
+
+            # The same build command release.yml runs
+            - run: yarn d2-app-scripts build
+
+            - name: Find the app zip
+              run: |
+                  shopt -s nullglob
+                  zips=(build/bundle/*.zip)
+                  if [ "${#zips[@]}" -ne 1 ]; then
+                      echo "Expected exactly one zip in build/bundle, found ${#zips[@]}"
+                      exit 1
+                  fi
+                  echo "ZIP=${zips[0]}" >> "$GITHUB_ENV"
+                  echo "BUNDLE=${zips[0]}.sigstore.json" >> "$GITHUB_ENV"
+                  echo "ZIP_SHA256=$(sha256sum "${zips[0]}" | cut -d' ' -f1)" >> "$GITHUB_ENV"
+
+            - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+              with:
+                  cosign-release: v3.1.6
+
+            # Sigstore's test instance. Its trust root gets a directory of its own, and every later
+            # cosign call in this job reads TUF_ROOT, so nothing here can touch the real instance.
+            - name: Sign on the Sigstore staging instance
+              run: |
+                  export TUF_ROOT="$RUNNER_TEMP/tuf-staging"
+                  echo "TUF_ROOT=$TUF_ROOT" >> "$GITHUB_ENV"
+                  cosign initialize --staging
+                  cosign sign-blob --yes --bundle "$BUNDLE" "$ZIP"
+
+            - name: Show who the certificate says signed it
+              run: |
+                  jq -r '.verificationMaterial.certificate.rawBytes' "$BUNDLE" | base64 -d > cert.der
+                  openssl x509 -inform DER -in cert.der -noout -dates -ext subjectAltName
+                  echo "Expected signer:   $SIGNER_IDENTITY"
+                  echo "Calling workflow:  $CALLER_IDENTITY"
+                  echo "Source repository: $GITHUB_REPOSITORY"
+
+            - name: Verify with the shared signer and the app's repository (must pass)
+              run: |
+                  cosign verify-blob \
+                      --bundle "$BUNDLE" \
+                      --certificate-identity "$SIGNER_IDENTITY" \
+                      --certificate-oidc-issuer "$OIDC_ISSUER" \
+                      --certificate-github-workflow-repository "$GITHUB_REPOSITORY" \
+                      --certificate-github-workflow-ref "$GITHUB_REF" \
+                      --certificate-github-workflow-sha "$GITHUB_SHA" \
+                      "$ZIP"
+
+            - name: Verify with the app's own workflow as signer (must fail)
+              run: |
+                  if cosign verify-blob --bundle "$BUNDLE" \
+                      --certificate-identity "$CALLER_IDENTITY" \
+                      --certificate-oidc-issuer "$OIDC_ISSUER" \
+                      "$ZIP" > /dev/null 2>&1; then
+                      echo "UNEXPECTED: the app's own workflow was accepted as the signer"
+                      exit 1
+                  fi
+                  echo "OK: rejected. The signer is the shared workflow, not the app's workflow."
+
+            - name: Verify as if it came from another app (must fail)
+              run: |
+                  if cosign verify-blob --bundle "$BUNDLE" \
+                      --certificate-identity "$SIGNER_IDENTITY" \
+                      --certificate-oidc-issuer "$OIDC_ISSUER" \
+                      --certificate-github-workflow-repository dhis2/some-other-app \
+                      "$ZIP" > /dev/null 2>&1; then
+                      echo "UNEXPECTED: a different source repository was accepted"
+                      exit 1
+                  fi
+                  echo "OK: rejected. Same signer for every app, so the app's repository has to be checked too."
+
+            - name: Verify a modified zip (must fail)
+              run: |
+                  cp "$ZIP" tampered.zip
+                  echo "tampered" >> tampered.zip
+                  if cosign verify-blob --bundle "$BUNDLE" \
+                      --certificate-identity "$SIGNER_IDENTITY" \
+                      --certificate-oidc-issuer "$OIDC_ISSUER" \
+                      tampered.zip > /dev/null 2>&1; then
+                      echo "UNEXPECTED: a modified zip was accepted"
+                      exit 1
+                  fi
+                  rm tampered.zip
+                  echo "OK: rejected"
+
+            - name: Summary
+              run: |
+                  {
+                      echo "## App signing proof of concept, shared workflow"
+                      echo ""
+                      echo "Signed on the Sigstore **staging** instance. Nothing was published."
+                      echo ""
+                      echo "| | |"
+                      echo "| --- | --- |"
+                      echo "| Zip | \`$(basename "$ZIP")\` |"
+                      echo "| sha256 | \`$ZIP_SHA256\` |"
+                      echo "| Signer, the same for every app | \`$SIGNER_IDENTITY\` |"
+                      echo "| Source repository, different per app | \`$GITHUB_REPOSITORY\` |"
+                      echo "| Called by | \`$CALLER_IDENTITY\` |"
+                      echo "| Commit | \`$GITHUB_SHA\` |"
+                      echo ""
+                      echo "Passed: signature verifies. Rejected: the app's own workflow as signer, another app's repository, a modified zip."
+                  } >> "$GITHUB_STEP_SUMMARY"
+
+            - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+              with:
+                  name: signed-app-zip
+                  path: |
+                      ${{ env.ZIP }}
+                      ${{ env.BUNDLE }}
+                  retention-days: 7
