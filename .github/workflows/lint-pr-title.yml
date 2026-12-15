@@ -14,4 +14,7 @@ jobs:
             - id: commitlint
               run: |
                 echo "CONFIG_PATH=$(node -e 'process.stdout.write(require("@dhis2/cli-style").config.commitlint)')" >> "$GITHUB_OUTPUT"
-            - run: echo "${{ github.event.pull_request.title }}" | npx commitlint --config ${{ steps.commitlint.outputs.CONFIG_PATH }}
+            - run: echo "$PR_TITLE" | npx commitlint --config "$CONFIG_PATH"
+              env:
+                  PR_TITLE: ${{ github.event.pull_request.title }}
+                  CONFIG_PATH: ${{ steps.commitlint.outputs.CONFIG_PATH }}
